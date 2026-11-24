@@ -4,7 +4,7 @@ Multi-rank SOM labelling writes one directory ``<stem>.parts/`` per output array
 each rank ``r`` writes only its own contiguous row slice into ``part-RRRR.npy``
 with a single writer per inode (preserving network filesystem write caching),
 and rank 0 atomically publishes ``manifest.json`` last after every rank has
-``fsync``ed and closed its part file.
+called ``fsync`` on and closed its part file.
 
 :func:`open_npy` opens either a plain ``.npy`` file or a ``<stem>.parts/``
 directory transparently. :class:`ShardedNpyArray` exposes one read-only array
@@ -530,6 +530,7 @@ def open_npy(path: str | os.PathLike[str], mmap_mode: Optional[str] = "r") -> np
     """Open a plain ``.npy`` file or a sharded ``<stem>.parts/`` dataset.
 
     Mode contract:
+
     - ``mmap_mode="r"`` (default): returns a read-only ``numpy.memmap`` for a
       plain ``.npy`` file or a lazy :class:`ShardedNpyArray` for ``.parts``.
     - ``mmap_mode=None``: returns an eager in-memory ``numpy.ndarray`` in both
@@ -707,8 +708,8 @@ def stitch_npy(
     """Assemble ``<stem>.parts`` into a single ``.npy`` file, checking every part's CRC-32.
 
     Checks that ``dest`` does not exist before reading any part bytes, truncates
-    and reuses any stale ``<dest>.partial`` file, ``fsync``s the stitched file,
-    atomically links it to ``dest``, ``fsync``s ``dest.parent`` when supported,
+    and reuses any stale ``<dest>.partial`` file, calls ``fsync`` on the stitched file,
+    atomically links it to ``dest``, calls ``fsync`` on ``dest.parent`` when supported,
     and deletes ``<stem>.parts`` afterwards only when ``delete_parts=True``.
     """
     if int(block) < 1:
