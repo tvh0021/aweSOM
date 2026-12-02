@@ -1447,9 +1447,9 @@ def predict_stream(
       its own rows (``stats["start"]`` is its first row).
       For files on a shared file system use :class:`NpyWriter`, one writer
       node per file.
-      Each rank writes ``part-RRRR.npy`` of its own ``hi - lo`` rows inside
-      ``<stem>.parts/`` and closes it with ``fsync``. After ``comm.allgather``,
-      rank 0 publishes ``manifest.json`` via :func:`write_npy_manifest`.
+      The caller opens an :class:`NpyWriter` per rank on ``part-RRRR.npy``
+      (``hi - lo`` rows) in ``<stem>.parts/``, closes it with ``fsync``,
+      gathers the part records, and calls :func:`write_npy_manifest` on rank 0.
       :func:`open_npy` reads the parts lazily, and :func:`stitch_npy` joins
       them into one file later.
       Several nodes writing one file is slow on network file systems (see

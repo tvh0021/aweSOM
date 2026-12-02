@@ -416,6 +416,39 @@ def test_cli_verify_and_stitch(tmp_path):
     np.testing.assert_array_equal(np.load(out), ref)
 
 
+def test_cli_runs_without_runpy_warning_and_package_exports_stay_lazy():
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    cli = subprocess.run(
+        [sys.executable, "-W", "error::RuntimeWarning", "-m", "aweSOM.npy_parts", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert cli.returncode == 0, cli.stderr
+    assert "RuntimeWarning" not in cli.stderr
+
+    probe = (
+        "import sys, aweSOM\n"
+        "assert 'aweSOM.npy_parts' not in sys.modules\n"
+        "assert {'ShardedNpyArray', 'open_npy', 'stitch_npy', 'npy_parts'} <= set(dir(aweSOM))\n"
+        "assert 'aweSOM.npy_parts' not in sys.modules\n"
+        "from aweSOM import ShardedNpyArray, open_npy, stitch_npy\n"
+        "assert 'aweSOM.npy_parts' in sys.modules\n"
+        "assert aweSOM.open_npy is open_npy and aweSOM.stitch_npy is stitch_npy\n"
+        "assert aweSOM.ShardedNpyArray is ShardedNpyArray\n"
+    )
+    out = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+
+    star_probe = (
+        "ns = {}\n"
+        "exec('from aweSOM import *', ns)\n"
+        "assert {'ShardedNpyArray', 'open_npy', 'stitch_npy', 'npy_parts'} <= set(ns)\n"
+    )
+    star = subprocess.run([sys.executable, "-c", star_probe], env=env, capture_output=True, text=True)
+    assert star.returncode == 0, star.stderr
+
+
 def test_symlinked_parts_cleanup_preserves_target_dataset(tmp_path):
     ref = np.arange(12, dtype=np.uint8)
     source = make_sharded(tmp_path / "source.npy", ref, [0, 5, 12])
