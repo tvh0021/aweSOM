@@ -12,7 +12,7 @@ Library defaults and radius schedule
 
 - ``epochs=60`` with radius phases ``(20, 10, 30)``: 20 epochs at ``r_max``, 10 epochs of linear taper strictly between ``r_max`` and ``r_min``, and 30 epochs at ``r_min``.
 - ``r_min=8`` (clamped to ``min(r_min, r_max)``) and ``r_max = max(xdim, ydim) + 1`` when ``r_max`` is omitted.
-- ``bmu="auto"``, which times ``"screen"`` and ``"patch"`` on up to 16,384 rows of the first chunk of each pass (``min(16384, len(first_chunk))``) and keeps the faster exact search for the rest of the pass.
+- ``bmu="auto"``, which stays CPU-only: it times ``"screen"`` and ``"patch"`` on up to 16,384 rows of the first chunk of each pass (``min(16384, len(first_chunk))``) and keeps the faster exact CPU search for the rest of the pass. Pass ``bmu="cuda_screen"`` explicitly to run exact BMU search on a CUDA GPU (see :doc:`gpu`).
 - ``final_pass="full"``, which computes the final quantization error and per-node hit counts over all rows after the last epoch.
 
 All arguments after ``epochs`` are keyword-only. Pass ``phases=(P, T, M)`` as three non-negative integers summing to ``epochs`` to override the three phase lengths. When ``phases`` is omitted for any epoch count other than 60, :func:`aweSOM.stream.radius_phases` and :func:`aweSOM.stream.radius_schedule` use the proportion split ``P = ceil(epochs / 2)``, ``T = min(ceil(epochs / 4), epochs - P)``, and ``M = epochs - P - T``, so 40 epochs give ``(20, 10, 10)``. ``info["radius_phases"]`` records the chosen phase tuple, and ``info["radius"]`` holds the per-epoch radius array.
@@ -34,11 +34,11 @@ Both :func:`aweSOM.stream.train_batch_stream` and :func:`aweSOM.stream.predict_s
 Chunking, threads, and reproducibility
 --------------------------------------
 
-:func:`aweSOM.stream.train_batch_stream` splits each chunk into ``groups`` contiguous row ranges (64 by default), accumulates per-node sums into separate ``float64`` slots, and reduces the slots in a fixed order at the end of the epoch. For a fixed ``chunk`` and ``groups``, trained weights are bitwise independent of the Numba thread count and of whether ``bmu`` is ``"auto"``, ``"screen"``, ``"patch"``, or ``"numba"``. Changing ``chunk`` or ``groups`` changes ``float64`` summation order in the last bits, so bitwise reproducibility requires the same ``chunk`` and ``groups``.
+:func:`aweSOM.stream.train_batch_stream` splits each chunk into ``groups`` contiguous row ranges (64 by default), accumulates per-node sums into separate ``float64`` slots, and reduces the slots in a fixed order at the end of the epoch. For a fixed ``chunk`` and ``groups``, trained weights are bitwise independent of the Numba thread count and of whether ``bmu`` is ``"auto"``, ``"screen"``, ``"patch"``, ``"numba"``, or ``"cuda_screen"``. Changing ``chunk`` or ``groups`` changes ``float64`` summation order in the last bits, so bitwise reproducibility requires the same ``chunk`` and ``groups``.
 
-Peak memory during training is roughly ``2 * chunk * F * itemsize + chunk * 12`` bytes for the active chunk, prefetched chunk, and BMU buffers, plus ``groups * nodes * (F + 1) * 8`` bytes for the ``float64`` accumulators.
+Peak memory during training is roughly ``2 * chunk * F * itemsize + chunk * 12`` bytes for the active chunk, prefetched chunk, and BMU buffers, plus ``groups * nodes * (F + 1) * 8`` bytes for the ``float64`` accumulators (with ``bmu="cuda_screen"`` adding three pinned host chunk buffers; see :doc:`gpu`).
 
-:func:`aweSOM.stream.predict_stream` evaluates each row independently, so its cluster labels, BMU node indices, and Euclidean distances are bitwise identical across ``chunk`` sizes and across the ``"screen"``, ``"patch"``, and ``"numba"`` backends.
+:func:`aweSOM.stream.predict_stream` evaluates each row independently, so its cluster labels, BMU node indices, and Euclidean distances are bitwise identical across ``chunk`` sizes and across the ``"screen"``, ``"patch"``, ``"numba"``, and ``"cuda_screen"`` backends.
 
 In single-process runs, ``info`` from :func:`aweSOM.stream.train_batch_stream` and ``stats`` from :func:`aweSOM.stream.predict_stream` report ``ranks = 1`` and ``rank = 0``. :func:`aweSOM.stream.peak_rss_bytes` and ``info["peak_rss"]`` return the process peak resident set size in bytes on POSIX systems and ``None`` when Python's ``resource`` module is absent.
 
@@ -62,7 +62,7 @@ Pass ``checkpoint="run.npz", resume=True`` to continue from the last completed e
 Streaming inference, narrow label dtypes, and ``out_node``
 ----------------------------------------------------------
 
-:func:`aweSOM.stream.predict_stream` labels a streamed data source using ``backend="screen"`` (default), ``"patch"`` (with ``lattice_shape=(xdim, ydim)``), or ``"numba"``:
+:func:`aweSOM.stream.predict_stream` labels a streamed data source using ``backend="screen"`` (default), ``"patch"`` (with ``lattice_shape=(xdim, ydim)``), ``"numba"``, or ``"cuda_screen"`` (with optional ``device``; call :func:`aweSOM.stream.cuda_available` to check CUDA availability, and see :doc:`gpu` for GPU setup and MPI device selection):
 
 - When ``out=None``, :func:`aweSOM.stream.predict_stream` allocates an in-memory array using :func:`aweSOM.inference.narrow_label_dtype`: ``uint8`` when all cluster IDs are non-negative and at most 255, ``uint16`` when non-negative and at most 65,535, and ``int32`` otherwise (including negative IDs or empty arrays). Pass a preallocated ``int32`` ``out`` array, or cast the returned array, when you need signed arithmetic on the labels. :meth:`aweSOM.som.Lattice.predict` continues to return ``int32``. :func:`aweSOM.run_som.save_cluster_labels` uses the same narrowing helper for integer arrays while preserving ``v1.4.0`` file bytes for all integer, float, and boolean inputs.
 - Pass ``out_node`` to write the BMU node index for each row alongside cluster labels (for example into a ``uint16`` or ``int32`` array or :class:`aweSOM.stream.NpyWriter`). Pass ``out_distance`` to write the ``float64`` Euclidean BMU distance for each row.

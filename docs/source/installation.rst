@@ -15,6 +15,14 @@ Installation
 
         pip install ".[mpi]"
 
+   For the optional ``cuda_screen`` CUDA GPU backend in a CUDA 12 environment, install the optional ``[cuda]`` extra:
+
+    .. code-block:: bash
+
+        pip install ".[cuda]"
+
+   ``[cuda]`` installs CuPy for the ``cuda_screen`` SOM backend. SCE on GPU still needs JAX with CUDA.
+
 2. Install JAX with CUDA support separately, otherwise JAX will not recognize the GPU:
 
     .. code-block:: bash

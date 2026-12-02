@@ -112,6 +112,7 @@ __all__ = [
     "NpyWriter",
     "ShardedNpyArray",
     "copy_npy_rows",
+    "cuda_available",
     "npy_crc32",
     "open_npy",
     "stitch_npy",
@@ -128,6 +129,11 @@ __all__ = [
 ]
 
 DEFAULT_GROUPS = 64
+# Private knobs of the queued cuda_screen training pass (see _pass_queued).
+_GPU_PIPELINE = True  # False: one synchronous search per chunk, as before
+_GPU_SLOTS = 3  # chunks in flight: staging, searching and accumulating
+_STAGE_THREADS = 16  # ordered workers copying or scaling a chunk into pinned memory
+_STAGE_MIN = 1 << 16  # values below which staging runs on the calling thread
 
 
 # --------------------------------------------------------------------- sources
@@ -142,6 +148,16 @@ def _as_float(block: np.ndarray) -> np.ndarray:
     if block.dtype not in (np.float32, np.float64):
         block = block.astype(np.float64)
     return np.ascontiguousarray(block)
+
+
+def _scale_rows(x: np.ndarray, scale: tuple, out: Optional[np.ndarray] = None) -> np.ndarray:
+    """``(x - offset) / scale`` in float64: the two operations of
+    :meth:`aweSOM.model.Scaler.transform`, in the same order for every value."""
+    offset, div = scale
+    if out is None:
+        return (x - offset) / div
+    np.subtract(x, offset, out=out)
+    return np.divide(out, div, out=out)
 
 
 def _check_chunk(c: np.ndarray, n_feat: int) -> None:
@@ -161,6 +177,7 @@ class _ArraySource:
         self.data = data
         self.n, self.n_feat = int(shape[0]), int(shape[1])
         self.h5 = _is_h5(data)
+        self.scale = None  # rows are read as given
 
     def read(self, start: int, stop: int) -> np.ndarray:
         return _as_float(self.data[start:stop])
@@ -202,6 +219,10 @@ class _CallableSource:
       resume. When the counting pass is skipped, ``calls`` is advanced by one
       in its place, so call ``k`` is the same call as in a run that made the
       pass (``rows(ix)`` is then expected to act as one call).
+    - ``_awesom_raw_scaler`` (private): an :class:`aweSOM.model.Scaler`. The
+      callable then yields raw rows and every chunk and ``rows(ix)`` result is
+      scaled here with ``Scaler.transform``'s two float64 operations; the
+      ``cuda_screen`` training pass scales straight into its pinned buffers.
     """
 
     def __init__(
@@ -213,6 +234,9 @@ class _CallableSource:
         self.fn = fn
         self.n = n_samples
         self.n_feat = n_features
+        raw = getattr(fn, "_awesom_raw_scaler", None)
+        self.scale = None if raw is None else (np.asarray(raw.offset, np.float64),
+                                               np.asarray(raw.scale, np.float64))
         if self.n_feat is None:
             for name in ("n_feat", "n_features"):
                 value = getattr(fn, name, None)
@@ -238,16 +262,26 @@ class _CallableSource:
                 raise ValueError(f"n_samples={self.n} but the source yielded {n} rows")
             self.n = n
 
-    def lazy(self) -> Iterator[tuple[int, Callable[[], np.ndarray]]]:
-        """One call of the source as ``(rows, read)`` pairs; ``read()`` returns the float chunk."""
+    def lazy(self, raw: bool = False) -> Iterator[tuple[int, Callable[[], np.ndarray]]]:
+        """One call of the source as ``(rows, read)`` pairs; ``read()`` returns the float chunk
+        (scaled, unless ``raw``)."""
+        scale = None if raw else self.scale
+
+        def ready(block):
+            block = _as_float(block)
+            if scale is None:
+                return block
+            _check_chunk(block, self.n_feat)  # before broadcasting against the scaler
+            return _scale_rows(block, scale)
+
         lazy = getattr(self.fn, "lazy_chunks", None)
         if callable(lazy):
             for m, read in lazy():
-                yield int(m), (lambda read=read: _as_float(read()))
+                yield int(m), (lambda read=read: ready(read()))
             return
         for block in self.fn():
             block = np.asarray(block)
-            yield block.shape[0], (lambda block=block: _as_float(block))
+            yield block.shape[0], (lambda block=block: ready(block))
 
     def rows(self, ix: np.ndarray) -> np.ndarray:
         """Rows ``ix`` as float64: the callable's ``rows`` if it has one, else one
@@ -256,7 +290,7 @@ class _CallableSource:
         if callable(own):
             out = np.asarray(own(ix), np.float64)
             _check_chunk(out, self.n_feat)
-            return out
+            return out if self.scale is None else _scale_rows(out, self.scale)
         order = np.argsort(ix, kind="stable")
         sorted_ix = ix[order]
         out = np.empty((len(ix), self.n_feat), np.float64)
@@ -499,6 +533,7 @@ def _epoch_chunks(
     rng: Optional[np.random.Generator],
     rank: int = 0,
     size: int = 1,
+    raw: bool = False,
 ) -> Iterator[np.ndarray]:
     """Chunks of one pass: all rows, or a stratified block sample (array sources),
     or a Bernoulli row sample (callable sources).
@@ -506,10 +541,11 @@ def _epoch_chunks(
     With ``size > 1`` only the chunks with index ``i % size == rank`` are
     yielded (round-robin ownership). The chunk boundaries and the random draws
     do not depend on ``rank`` or ``size``, so the ranks together see exactly
-    the rows of a single-process pass.
+    the rows of a single-process pass. ``raw`` leaves the rows of a callable
+    with a scaler unscaled (the caller scales them).
     """
     if isinstance(source, _CallableSource):
-        for i, (m, read) in enumerate(source.lazy()):
+        for i, (m, read) in enumerate(source.lazy(raw)):
             keep = rng.random(m) < fraction if fraction < 1.0 else None
             if i % size != rank:
                 continue
@@ -652,6 +688,8 @@ class _BMU:
     original node IDs and reference arithmetic, including the lowest-index tie
     rule.
 
+    ``"cuda_screen"`` (optional CuPy) certifies a float32 winner or falls
+    back to float64, as ``"screen"`` does on the CPU.
     ``"auto"`` times the screen and patch searches on the first rows of the
     first chunk and keeps the faster one for the pass (both are exact, with
     bitwise-equal results, so the choice only affects speed).
@@ -666,9 +704,15 @@ class _BMU:
         xdim: int,
         ydim: int,
         first_epoch: bool = False,
+        device: Optional[int] = None,
     ):
         self.w = np.ascontiguousarray(weights, np.float64)
         self.kind = kind
+        if kind == "cuda_screen":
+            from ._gpu_screen import GpuScreenSearcher
+            # The device is passed only when chosen, so stand-in searchers need no new argument.
+            on = {} if device is None else {"device": int(device)}
+            self.gpu = GpuScreenSearcher(self.w, xdim, ydim, **on)
         self.feature = first_epoch
         if kind in ("screen", "patch", "auto") and (
             not np.all(np.isfinite(self.w)) or np.abs(self.w).max() > 1e15
@@ -684,6 +728,8 @@ class _BMU:
                 self.patches = lattice_patches(self.w, xdim, ydim)
 
     def _run(self, kind: str, block, idx, d2) -> int:
+        if kind == "cuda_screen":
+            return self.gpu(block, idx, d2)
         if kind == "screen":
             return int(_screen_kernel(self.w, self.w32, self.wmax, block, idx, d2, SCREEN_TILE))
         if kind == "patch":
@@ -714,6 +760,8 @@ class BMUSearcher:
     Backends ``"patch"`` (needs ``lattice_shape``), ``"screen"`` and
     ``"numba"`` give bitwise the same nodes (lowest index on ties) and float64
     squared distances as :func:`aweSOM.inference.best_match_nodes`.
+    ``"cuda_screen"`` gives the same nodes and distances, and keeps the CUDA
+    weights, compiled kernels and staging buffers on ``device``.
 
     Example:
         >>> search = BMUSearcher(weights, "patch", lattice_shape=(xdim, ydim))
@@ -725,6 +773,7 @@ class BMUSearcher:
         weights: np.ndarray,
         backend: str = "patch",
         lattice_shape: Optional[tuple[int, int]] = None,
+        device: Optional[int] = None,
     ):
         if backend not in _SEARCH_BACKENDS:
             raise ValueError(f"backend must be one of {', '.join(_SEARCH_BACKENDS)}")
@@ -744,7 +793,9 @@ class BMUSearcher:
             backend,
             int(xdim),
             int(ydim),
+            device=device,
         )
+        self.device = getattr(self._bmu.gpu, "device", device) if backend == "cuda_screen" else device
 
     def __call__(self, data: np.ndarray, idx: Optional[np.ndarray] = None,
                  d2: Optional[np.ndarray] = None) -> tuple[np.ndarray, np.ndarray]:
@@ -776,7 +827,116 @@ def peak_rss_bytes() -> Optional[int]:
     return int(r if sys.platform == "darwin" else r * 1024)
 
 
+def cuda_available() -> bool:
+    """True if CuPy imports and sees at least one CUDA device; never raises.
+
+    Imports :mod:`aweSOM._gpu_screen` only when called, so importing
+    :mod:`aweSOM.stream` does not load the GPU module.
+    """
+    from ._gpu_screen import cuda_available as _cuda_available
+
+    return _cuda_available()
+
+
 # --------------------------------------------------------------------- trainer
+
+
+def _stage(pool, c: np.ndarray, dst: np.ndarray, scale) -> None:
+    """Copy (or, with ``scale``, scale) chunk ``c`` into ``dst`` with ordered workers.
+
+    Worker ``i`` of ``k`` writes rows ``[i * m // k, (i + 1) * m // k)``; every
+    value goes through the same operations whatever the split, so ``dst``
+    does not depend on the number of workers.
+    """
+    m = c.shape[0]
+    k = min(_STAGE_THREADS, numba.get_num_threads(), m) if c.size >= _STAGE_MIN else 1
+
+    def part(i):
+        lo, hi = (i * m) // k, ((i + 1) * m) // k
+        if scale is None:
+            np.copyto(dst[lo:hi], c[lo:hi])
+        else:
+            _scale_rows(c[lo:hi], scale, out=dst[lo:hi])
+
+    if k == 1:
+        part(0)
+    else:
+        list(pool.map(part, range(k)))
+
+
+def _pass_queued(it, bmu, ring, scale, n_feat, s_g, n_g, q_g, stats, prefetch) -> None:
+    """The chunk loop of :func:`_pass` for ``cuda_screen``, queued across chunks.
+
+    Chunk ``j`` is staged into ring slot ``j % S`` (S = ``_GPU_SLOTS``) and
+    queued on the device; then chunk ``j - S + 1`` is accumulated from its
+    pinned slot. So the device searches the next chunks while the host reads,
+    stages and accumulates, and the reader's array is released once staged.
+    Chunks are accumulated in the order read, each with its own row count,
+    so the sums are bitwise those of the synchronous loop. A chunk of more
+    rows than the searcher's ``chunk`` takes the synchronous path after the
+    queue is emptied, which bounds the pinned slots. Every queued chunk is
+    accumulated (and the device idle) before this returns or raises.
+    """
+    slots = len(ring.slots)
+    queue: list = []
+
+    def accumulate():
+        k, m = queue.pop(0)
+        t0 = time.perf_counter()
+        x, idx, d2 = ring.result(k, m)
+        t1 = time.perf_counter()
+        _accumulate_groups(x, idx, d2, s_g, n_g, q_g)
+        stats["bmu"] += t1 - t0
+        stats["acc"] += time.perf_counter() - t1
+
+    k = 0
+    with concurrent.futures.ThreadPoolExecutor(min(_STAGE_THREADS, numba.get_num_threads())) as pool:
+        try:
+            t_read = time.perf_counter()
+            for c in it:
+                if not prefetch:
+                    stats["io_wait"] += time.perf_counter() - t_read
+                _check_chunk(c, n_feat)
+                m = c.shape[0]
+                if not m:  # adds nothing to the sums
+                    t_read = time.perf_counter()
+                    continue
+                t0 = time.perf_counter()
+                if m > ring.s.chunk:  # synchronous, as in _pass
+                    while queue:
+                        accumulate()
+                    t0 = time.perf_counter()
+                    if scale is not None:
+                        c = _scale_rows(c, scale)
+                    idx, d2 = np.empty(m, np.int32), np.empty(m)
+                    stats["fallbacks"] += bmu(c, idx, d2)
+                    t1 = time.perf_counter()
+                    _accumulate_groups(c, idx, d2, s_g, n_g, q_g)
+                    stats["bmu"] += t1 - t0
+                    stats["acc"] += time.perf_counter() - t1
+                    stats["rows"] += m
+                    t_read = time.perf_counter()
+                    continue
+                # Slot k is idle: its last chunk was accumulated before this one was read.
+                _stage(pool, c, ring.rows(k, m, np.dtype(np.float64) if scale is not None else c.dtype), scale)
+                del c  # staged: the reader may reuse its array
+                ring.launch(k, m)
+                queue.append((k, m))
+                k = (k + 1) % slots
+                stats["bmu"] += time.perf_counter() - t0
+                stats["rows"] += m
+                if len(queue) == slots:
+                    accumulate()
+                t_read = time.perf_counter()
+            while queue:
+                accumulate()
+        except BaseException:
+            try:
+                ring.drain()
+            except BaseException:
+                pass  # the first error wins
+            raise
+        ring.drain()
 
 
 def _pass(
@@ -799,29 +959,37 @@ def _pass(
     n_g = np.zeros((groups, n_nodes))
     q_g = np.zeros(groups)
     stats = {"io_wait": 0.0, "bmu": 0.0, "acc": 0.0, "fallbacks": 0, "rows": 0}
-    it = _epoch_chunks(source, chunk, fraction, block, rng, rank, size)
+    ring = None
+    if _GPU_PIPELINE and bmu.kind == "cuda_screen":
+        make = getattr(bmu.gpu, "_train_ring", None)  # stand-in searchers have none
+        ring = None if make is None else make(_GPU_SLOTS)
+    scale = getattr(source, "scale", None) if ring is not None else None
+    it = _epoch_chunks(source, chunk, fraction, block, rng, rank, size, raw=scale is not None)
     if prefetch:
         it = _prefetched(it, stats)
-    idx = np.empty(0, np.int32)
-    d2 = np.empty(0)
-    t_read = time.perf_counter()
-    for c in it:
-        if not prefetch:
-            stats["io_wait"] += time.perf_counter() - t_read
-        _check_chunk(c, n_feat)
-        m = c.shape[0]
-        if idx.shape[0] < m:
-            idx = np.empty(m, np.int32)
-            d2 = np.empty(m)
-        t0 = time.perf_counter()
-        stats["fallbacks"] += bmu(c, idx[:m], d2[:m])
-        t1 = time.perf_counter()
-        _accumulate_groups(c, idx[:m], d2[:m], s_g, n_g, q_g)
-        t2 = time.perf_counter()
-        stats["bmu"] += t1 - t0
-        stats["acc"] += t2 - t1
-        stats["rows"] += m
+    if ring is not None:
+        _pass_queued(it, bmu, ring, scale, n_feat, s_g, n_g, q_g, stats, prefetch)
+    else:
+        idx = np.empty(0, np.int32)
+        d2 = np.empty(0)
         t_read = time.perf_counter()
+        for c in it:
+            if not prefetch:
+                stats["io_wait"] += time.perf_counter() - t_read
+            _check_chunk(c, n_feat)
+            m = c.shape[0]
+            if idx.shape[0] < m:
+                idx = np.empty(m, np.int32)
+                d2 = np.empty(m)
+            t0 = time.perf_counter()
+            stats["fallbacks"] += bmu(c, idx[:m], d2[:m])
+            t1 = time.perf_counter()
+            _accumulate_groups(c, idx[:m], d2[:m], s_g, n_g, q_g)
+            t2 = time.perf_counter()
+            stats["bmu"] += t1 - t0
+            stats["acc"] += t2 - t1
+            stats["rows"] += m
+            t_read = time.perf_counter()
     stats["s"] = s_g.sum(axis=0)
     stats["n"] = n_g.sum(axis=0)
     stats["qe_sum"] = float(q_g.sum())
@@ -833,6 +1001,7 @@ _TRAIN_BMU = (
     "screen",
     "patch",
     "numba",
+    "cuda_screen",
 )
 CHECKPOINT_FORMAT = "aweSOM.stream.checkpoint/1"
 _RANK_FIELDS = ("rows", "fallbacks", "io_wait", "bmu", "acc", "pass_time")
@@ -895,6 +1064,9 @@ def train_batch_stream(
 
     Arguments after ``epochs`` are keyword-only.
 
+    ``train_batch_stream`` takes no ``device`` argument. With
+    ``bmu="cuda_screen"``, each rank trains on its current CUDA device.
+
     Args:
         data_source: ``(N, F)`` ndarray, ``numpy.memmap`` or ``h5py.Dataset``
             (sliced by rows), or a zero-argument callable returning a fresh
@@ -910,7 +1082,8 @@ def train_batch_stream(
         chunk: Rows read and processed at once (array sources). Memory is about
             ``2 * chunk * F * itemsize + chunk * 12`` bytes for data, prefetch
             and BMU buffers, plus ``groups * nodes * (F + 1) * 8`` bytes of
-            accumulators.
+            accumulators; ``"cuda_screen"`` adds three pinned buffers of
+            ``chunk * (F * 8 + 12)`` bytes or less.
         r_max: Initial radius; defaults to ``max(xdim, ydim) + 1``.
         r_min: Final radius; clamped to ``r_max``.
         seed: Seed of ``np.random.default_rng`` for the initial lattice. With
@@ -924,6 +1097,7 @@ def train_batch_stream(
             patches, :func:`aweSOM.inference.best_match_nodes_patch`; the first
             epoch uses feature-space groups with certified bounds) or ``"numba"``
             (float64 brute force).
+            The optional ``"cuda_screen"`` runs the screen with CuPy on a CUDA device.
             All give the exact float64 BMU (bitwise-equal labels), so the
             weights do not depend on the choice.
         sample_fraction: Fraction of the rows used per epoch (fresh stratified
@@ -979,6 +1153,7 @@ def train_batch_stream(
         exact (float64 distance of the exact BMU); with sampling it is
         measured on the next epoch's sample. ``hits`` is empty when
         ``final_pass="none"``.
+        ``fallbacks`` is always 0 with ``"cuda_screen"``, which keeps no device counter.
     """
     if bmu not in _TRAIN_BMU:
         raise ValueError(f"bmu must be one of {', '.join(_TRAIN_BMU)}")
@@ -1036,7 +1211,7 @@ def train_batch_stream(
         if sample_fraction < 1.0:
             expect.update(sample_seed=int(s_seed), sample_block=int(sample_block))
 
-        if resume and os.path.exists(checkpoint):
+        def load_resume() -> dict:
             meta, arrays = read_checkpoint(checkpoint)
             if meta.get("ranks") != size:
                 raise ValueError(f"checkpoint was written by a run with {meta.get('ranks')} rank(s), this run has "
@@ -1046,18 +1221,39 @@ def train_batch_stream(
                     raise ValueError(f"checkpoint has {k}={meta.get(k)!r}, this run {v!r}")
             if not np.array_equal(arrays["radius"], radii):
                 raise ValueError("checkpoint radius schedule differs (r_max, r_min, epochs or phases)")
-            start = int(meta["epoch"])
-            w = np.array(arrays["weights"], np.float64)
+            return dict(start=int(meta["epoch"]), w=np.array(arrays["weights"], np.float64),
+                        rec={k: np.array(arrays[k]) for k in keys}, rows=np.array(arrays["rows_per_epoch"]),
+                        fallbacks=np.array(arrays["fallbacks"]), qe=np.array(arrays["qe"]),
+                        qe_initial=float(meta["qe_initial"]), bmu_kind=list(meta["bmu_kind"]),
+                        rank_rec={k: list(meta["rank_records"][k]) for k in _RANK_FIELDS},
+                        calls=None if meta.get("calls") is None else int(meta["calls"]))
+
+        # Under MPI only rank 0 looks at the checkpoint: a parallel file system can show the
+        # file to one rank and not yet to another, and ranks that disagree on resuming would
+        # wait in different collectives. Rank 0 broadcasts the decision, or its error.
+        state, failure = None, None
+        if root or red is None:
+            try:
+                if resume and os.path.exists(checkpoint):
+                    state = load_resume()
+            except BaseException as exc:
+                failure = exc
+        if red is not None:
+            state_w = state.pop("w") if state is not None else None
+            status, state = red.bcast_object((None if failure is None else repr(failure), state))
+            if status is not None and not root:
+                raise RuntimeError(f"rank 0 could not resume from checkpoint {checkpoint}: {status}")
+        if failure is not None:
+            raise failure
+        if state is not None:
+            start, qe_initial = state["start"], state["qe_initial"]
             for k in keys:
-                rec[k][:] = arrays[k]
-            rows[:] = arrays["rows_per_epoch"]
-            fallbacks[:] = arrays["fallbacks"]
-            qe_after[:] = arrays["qe"]
-            qe_initial = float(meta["qe_initial"])
-            bmu_kinds = list(meta["bmu_kind"])
-            rank_rec = {k: list(meta["rank_records"][k]) for k in _RANK_FIELDS}
-            if meta.get("calls") is not None and fn is not None and hasattr(fn, "calls"):
-                fn.calls = int(meta["calls"])
+                rec[k][:] = state["rec"][k]
+            rows[:], fallbacks[:], qe_after[:] = state["rows"], state["fallbacks"], state["qe"]
+            bmu_kinds, rank_rec = state["bmu_kind"], state["rank_rec"]
+            if state["calls"] is not None and fn is not None and hasattr(fn, "calls"):
+                fn.calls = state["calls"]
+            w = state["w"] if red is None else red.bcast(state_w if root else None, (n_nodes, n_feat))
         else:
             w = None
             if initial_weights is not None:
@@ -1201,11 +1397,13 @@ _SEARCH_BACKENDS = (
     "numba",
     "screen",
     "patch",
+    "cuda_screen",
 )
 _PREDICT_BACKENDS = (
     "numba",
     "screen",
     "patch",
+    "cuda_screen",
 )
 
 
@@ -1247,6 +1445,7 @@ def predict_stream(
     n_samples: Optional[int] = None,
     out_node: Any = None,
     comm: Any = None,
+    device: Optional[int] = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Label every row of a streamed source with its best-matching node's cluster.
 
@@ -1254,6 +1453,7 @@ def predict_stream(
     with the same backend. ``"numba"``, ``"screen"`` and ``"patch"`` give the
     same nodes, including the lowest-index tie rule, and the same float64
     distances bit for bit.
+    ``"cuda_screen"`` gives the same nodes and distances as well.
 
     Two ways to run with several MPI ranks:
 
@@ -1266,9 +1466,9 @@ def predict_stream(
       its own rows (``stats["start"]`` is its first row).
       For files on a shared file system use :class:`NpyWriter`, one writer
       node per file.
-      Each rank writes ``part-RRRR.npy`` of its own ``hi - lo`` rows inside
-      ``<stem>.parts/`` and closes it with ``fsync``. After ``comm.allgather``,
-      rank 0 publishes ``manifest.json`` via :func:`write_npy_manifest`.
+      The caller opens an :class:`NpyWriter` per rank on ``part-RRRR.npy``
+      (``hi - lo`` rows) in ``<stem>.parts/``, closes it with ``fsync``,
+      gathers the part records, and calls :func:`write_npy_manifest` on rank 0.
       :func:`open_npy` reads the parts lazily, and :func:`stitch_npy` joins
       them into one file later.
       Several nodes writing one file is slow on network file systems (see
@@ -1276,9 +1476,13 @@ def predict_stream(
       overwrite other nodes' rows.
       The call returns once this rank's rows are written; close the writers
       before anyone reads them.
+      For ``"cuda_screen"`` the call is collective, because the device choice
+      uses the node communicator.
     - Local blocks, no ``comm``: each rank holds its own rows (for example the
       cells of one AsterX rank) and calls this function, or
       :func:`aweSOM.inference.predict`, on that block.
+      Pass ``device=aweSOM.distributed.gpu_device(comm)`` for ``"cuda_screen"``
+      when a node has several GPUs.
 
     Args:
         weights: ``(nodes, F)`` lattice.
@@ -1298,15 +1502,20 @@ def predict_stream(
             ``"screen"`` is the default.
             ``"numba"`` is the float64 reference scan.
             ``"patch"`` is exact too and faster on trained lattices; it needs ``lattice_shape``.
+            ``"cuda_screen"`` (optional) needs CuPy and a CUDA device.
         lattice_shape: ``(xdim, ydim)`` for ``backend="patch"``.
         prefetch: Read the next chunk in a background thread.
         n_samples: Rows of a callable source if known.
         out_node: Optional writable integer array for the BMU node index, sized like ``out``.
         comm: mpi4py communicator: label this rank's row range only (see above).
+        device: CUDA device index for ``"cuda_screen"``. Default: with ``comm``,
+            :func:`aweSOM.distributed.gpu_device` (the node-local rank modulo
+            the visible device count); without, the current device.
 
     Returns:
         ``(out, stats)``. ``stats`` holds rows, seconds, io_wait, compute,
         write, start and stop (this rank's rows), rank and ranks.
+        ``stats["device"]`` is the CUDA device index, or None.
     """
     if backend not in _PREDICT_BACKENDS:
         raise ValueError(f"backend must be one of {', '.join(_PREDICT_BACKENDS)}")
@@ -1343,17 +1552,33 @@ def predict_stream(
         bases = tuple(
             0 if a is None or len(a) == source.n else lo for a in (out, out_distance, out_node)
         )
+    if backend == "cuda_screen" and device is None and comm is not None:
+        from .distributed import gpu_device
+
+        device = gpu_device(comm)
     stats: dict[str, Any] = {"io_wait": 0.0, "compute": 0.0, "write": 0.0}
     it = _range_chunks(source, chunk, lo, hi)
     if prefetch:
         it = _prefetched(it, stats)
     t_start = time.perf_counter()
-    rows = _label_host(w, clusters, it, (out, out_distance, out_node), lo, bases, stats,
-                       backend, lattice_shape)
+    if backend == "cuda_screen":
+        gpu = _BMU(
+            w,
+            backend,
+            len(clusters),
+            1,
+            device=device,
+        ).gpu
+        rows = _label_queued(gpu, clusters, it, (out, out_distance, out_node), lo, bases, stats,
+                             w.shape[1])
+    if backend != "cuda_screen":
+        rows = _label_host(w, clusters, it, (out, out_distance, out_node), lo, bases, stats,
+                           backend, lattice_shape)
     if not rows and source.n_feat is not None and source.n_feat != w.shape[1]:
         raise ValueError(f"data has {source.n_feat} features but the lattice has {w.shape[1]}")
     stats["seconds"] = time.perf_counter() - t_start
     stats.update(rows=rows, start=lo, stop=hi, rank=rank, ranks=size)
+    stats["device"] = None if device is None else int(device)
     return out, stats
 
 
@@ -1387,6 +1612,84 @@ def _label_host(weights, clusters, chunks, outs, pos, bases, stats, backend, lat
         pos += m
         stats["compute"] += t1 - t0
         stats["write"] += time.perf_counter() - t1
+    return pos - first
+
+
+def _label_dtype(out: Any, clusters: np.ndarray) -> np.dtype:
+    """Device label dtype: ``out``'s integer dtype if it holds every cluster id, else int32.
+
+    Writing ``clusters.astype(dt)[idx]`` then equals writing ``clusters[idx]``.
+    """
+    dt = np.dtype(getattr(out, "dtype", np.int32))
+    if dt.kind in "iu" and dt.itemsize <= 4 and np.array_equal(clusters.astype(dt), clusters):
+        return dt
+    return np.dtype(np.int32)
+
+
+def _label_queued(
+    gpu, clusters, chunks, outs, pos, bases, stats, n_feat: Optional[int] = None
+) -> int:
+    """Label ``chunks`` on a CUDA searcher with ``submit`` from row ``pos`` on; return the row count.
+
+    Cluster ids are gathered on the device. Chunk ``k`` is written to ``out``
+    while chunk ``k + 1`` runs, so the device does not idle between chunks.
+    An ndarray ``out`` (memmaps included) of the label dtype receives labels
+    straight from the pinned staging buffers, on the same host thread and at
+    the same point between launches as a buffered write, so its write time is
+    counted as compute; other outputs go through two reused host buffers.
+    With ``out_node`` the device returns int32 nodes instead and the host
+    maps them to clusters. Distances leave the device only when
+    ``out_distance`` is given. ``bases`` are the first rows of ``out``,
+    ``out_distance`` and ``out_node`` (see :func:`predict_stream`).
+    """
+    out, out_distance, out_node = outs
+    base, base_d, base_n = bases
+    if n_feat is None:
+        n_feat = int(np.shape(gpu.w)[1])
+    nodes = out_node is not None
+    dt = np.dtype(np.int32) if nodes else _label_dtype(out, clusters)
+    table = None if nodes else gpu.cluster_map(clusters, dt)
+    direct = table is not None and isinstance(out, np.ndarray) and out.dtype == dt
+    buffers = [None, None]
+    queued = None
+    first = pos
+
+    def emit(token, start, m, labels, d2):
+        t0 = time.perf_counter()
+        gpu.wait(token)
+        t1 = time.perf_counter()
+        if nodes:
+            out_node[start - base_n : start - base_n + m] = labels
+            labels = clusters[labels]
+        if labels is not None:
+            out[start - base : start - base + m] = labels
+        if d2 is not None:
+            out_distance[start - base_d : start - base_d + m] = np.sqrt(d2, out=d2)
+        stats["compute"] += t1 - t0
+        stats["write"] += time.perf_counter() - t1
+
+    try:
+        for k, c in enumerate(chunks):
+            _check_chunk(c, n_feat)
+            t0 = time.perf_counter()
+            m = c.shape[0]
+            b = buffers[k % 2]
+            if b is None or b[0] < m:
+                b = buffers[k % 2] = (m, None if direct else np.empty(m, dt),
+                                      None if out_distance is None else np.empty(m, np.float64))
+            labels = None if direct else b[1][:m]
+            d2 = None if out_distance is None else b[2][:m]
+            token = gpu.submit(c, out[pos - base : pos - base + m] if direct else labels, d2, table)
+            stats["compute"] += time.perf_counter() - t0
+            if queued is not None:
+                emit(*queued)
+            queued = token, pos, m, labels, d2
+            pos += m
+        if queued is not None:
+            emit(*queued)
+    except BaseException:
+        gpu.cancel()
+        raise
     return pos - first
 
 

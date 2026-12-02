@@ -298,5 +298,7 @@ def test_d3_infinite_rows_and_single_node_lattice_across_backends(dtype):
     assert d2_1[0] == 0.0 and d2_1[1] == 2.0
     assert np.all(np.isposinf(d2_1[2:])) and np.all(np.isposinf(dist1[2:]))
 
-    with pytest.raises(ValueError, match='backend must be "numba", "screen" or "patch"'):
+    with pytest.raises(
+        ValueError, match='backend must be "numba", "screen", "patch" or "cuda_screen"'
+    ):
         predict(weights, node_cluster, data, backend="unknown")

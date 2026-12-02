@@ -14,7 +14,7 @@ Authors:
 [Joonas Nättilä](https://natj.github.io) - University of Helsinki,
 [Jordy Davelaar](https://jordydavelaar.com) - Princeton University.
 
-Version: 1.11.0
+Version: 1.12.0
 
 ## 1. Installation
 
@@ -31,6 +31,14 @@ For multi-rank CPU streaming with MPI (on a system that already provides OpenMPI
 ```bash
 pip install ".[mpi]"
 ```
+
+For the optional `cuda_screen` CUDA GPU backend in a CUDA 12 environment, install the optional `[cuda]` extra:
+
+```bash
+pip install ".[cuda]"
+```
+
+`[cuda]` installs CuPy for the `cuda_screen` SOM backend. SCE on GPU still needs JAX with CUDA.
 
 2. Install JAX with CUDA support separately:
 
@@ -68,7 +76,7 @@ Or run a specific test function within a module:
 python -m pytest tests/[module]_test.py::test_[function]
 ```
 
-Two tests in `sce_test.py` import JAX with `pytest.importorskip("jax")`. Without JAX, pytest skips `test_jax_gpu_available` and `test_jax_cpu_available` and runs the other four tests. With JAX installed and no GPU, all six tests pass (`test_jax_gpu_available` loads a separate copy of `aweSOM.sce` under a mocked GPU backend). SCE itself runs on the CPU with NumPy when JAX or a GPU is missing. The `mpirun` tests in `stream_mpi_test.py`, `label_mpi_test.py`, and `node_local_rank_mpi_test.py` skip with a stated reason when `mpi4py` or `mpirun` is absent.
+Two tests in `sce_test.py` import JAX with `pytest.importorskip("jax")`. Without JAX, pytest skips `test_jax_gpu_available` and `test_jax_cpu_available` and runs the other four tests. With JAX installed and no GPU, all six tests pass (`test_jax_gpu_available` loads a separate copy of `aweSOM.sce` under a mocked GPU backend). SCE itself runs on the CPU with NumPy when JAX or a GPU is missing. The `mpirun` tests in `stream_mpi_test.py`, `label_mpi_test.py`, and `node_local_rank_mpi_test.py` skip with a stated reason when `mpi4py` or `mpirun` is absent. The CPU and fake-CuPy tests in `gpu_glue_test.py`, `gpu_device_retain_test.py`, `gpu_pipeline_test.py`, `label_mpi_gpu_test.py`, `gpu_screen_test.py`, `gpu_bucket_test.py`, and `gpu_train_pipeline_test.py` run without a GPU, and `gpu_screen_host_test.py` and `gpu_bucket_host_test.py` compile the kernel sources on the host when `clang++` or `g++` is present. `gpu_test.py` and the real-device tests in `gpu_screen_test.py`, `gpu_bucket_test.py`, and `gpu_train_pipeline_test.py` skip with a stated reason when CuPy or a CUDA GPU is absent.
 
 ## 3. Basic Usage - SOM
 
@@ -273,9 +281,10 @@ new_labels = loaded.predict(raw_new_data)
 new_labels, bmu_distances = loaded.predict(raw_new_data, return_distance=True)
 ```
 
-`predict` scales raw input with the stored `Scaler` and, with
-`return_distance=True`, also returns the Euclidean distance to the best-matching
-node in the scaled space. `backend` is `"screen"` (default), `"patch"`, or `"numba"`. Files
+`predict` scales raw input with the stored `Scaler` and forwards `backend` to
+`aweSOM.inference.predict`. With `return_distance=True`, it also returns the
+Euclidean distance to the best-matching node in the scaled space. `backend` is
+`"screen"` (default), `"patch"`, `"numba"`, or `"cuda_screen"`. Files
 record `format_version` 1. Every later 1.x release loads them, and `load` refuses
 a file with a newer version. The text file can be read without HDF5, for example
 from other languages.
@@ -293,29 +302,38 @@ Call `map.assign_cluster_to_lattice(target_clusters=4)` to merge centroids along
 
 ### Inference backends
 
-`aweSOM.inference` provides three CPU best-matching-unit backends that return bitwise-identical `int32` labels and `float64` distances:
+`aweSOM.inference` provides three CPU best-matching-unit backends and an optional CUDA GPU backend that return bitwise-identical `int32` labels and `float64` distances:
 
 - `"screen"` is the default in `SOMModel.predict`, `aweSOM.predict`, `Lattice.predict`, and `Lattice.best_match`. It scans all nodes in `float32` tiles, checks the winner against the `float32` rounding bound in `float64`, and falls back to the ascending `float64` scan on uncertified rows. Since `v1.9.0`, `"screen"` also checks that the `float32` runner-up squared distance is finite before certifying, so large finite `float64` inputs whose runner-up overflows `float32` fall back to `float64`.
-- `"patch"`, added in `v1.9.0`, groups the `(xdim, ydim)` lattice into rectangular patches with `float64` bounding balls and skips patches whose triangle-inequality lower bound exceeds the current best `float64` distance. Call `model.predict(raw_data, backend="patch")` on a `SOMModel`, or `aweSOM.predict(weights, clusters.ravel(order="F"), scaled_data, backend="patch", lattice_shape=(xdim, ydim))` on scaled arrays; `Lattice.predict` and `Lattice.best_match` do not accept `"patch"`.
+- `"patch"`, added in `v1.9.0`, groups the `(xdim, ydim)` lattice into rectangular patches with `float64` bounding balls and skips patches whose triangle-inequality lower bound exceeds the current best `float64` distance. Call `model.predict(raw_data, backend="patch")` on a `SOMModel`, or `aweSOM.predict(weights, clusters.ravel(order="F"), scaled_data, backend="patch", lattice_shape=(xdim, ydim))` on scaled arrays; `Lattice.predict` and `Lattice.best_match` stay CPU-only and accept neither `"patch"` nor `"cuda_screen"`.
 - `"numba"` runs the exhaustive ascending `float64` scan over every node in parallel Numba threads.
+- `"cuda_screen"`, added in `v1.12.0`, runs a `float32` CuPy scan on a CUDA 12 GPU, checks each winner in `float64`, and falls back to a full `float64` device scan on ambiguous rows (requires the optional `[cuda]` extra; see `docs/source/gpu.rst`).
 
-Keep `"screen"` on small trained maps such as `29x20` with `580` nodes, where a full `float32` tile scan runs about `2.1x` faster than patch bookkeeping. On medium trained maps such as `51x36` with `1,836` nodes or the `64x37` plasma map with `2,368` nodes, `"patch"` and `"screen"` stay within `1.3x` to `1.5x` of each other. Switch to `"patch"` on large smooth trained maps such as `91x64` with `5,824` nodes or `100x100` with `10,000` nodes, where `"patch"` runs `2.8x` faster than `"screen"` and `5.7x` faster than `"numba"` on `100x100` by skipping most patches in exact `float64` arithmetic. Avoid `"patch"` on untrained random weights, where overlapping bounding balls prevent pruning and make `"patch"` `7x` to `8x` slower than `"screen"` while still returning exact results. Across all three backends, exact ties pick the lowest node index, `NaN` candidate distances never win, non-finite or `> 1e15` weights delegate to `"numba"`, and query rows with no finite distance return node `0` and distance `inf`.
+Keep `"screen"` on small trained maps such as `29x20` with `580` nodes, where a full `float32` tile scan runs about `2.1x` faster than patch bookkeeping. On medium trained maps such as `51x36` with `1,836` nodes or the `64x37` plasma map with `2,368` nodes, `"patch"` and `"screen"` stay within `1.3x` to `1.5x` of each other. Switch to `"patch"` on large smooth trained maps such as `91x64` with `5,824` nodes or `100x100` with `10,000` nodes, where `"patch"` runs `2.8x` faster than `"screen"` and `5.7x` faster than `"numba"` on `100x100` by skipping most patches in exact `float64` arithmetic. Avoid `"patch"` on untrained random weights, where overlapping bounding balls prevent pruning and make `"patch"` `7x` to `8x` slower than `"screen"` while still returning exact results. Across all four backends, exact ties pick the lowest node index, `NaN` candidate distances never win, non-finite or `> 1e15` weights use the full `float64` scan, and query rows with no finite distance return node `0` and distance `inf`.
 
 ### CPU streaming for large datasets
 
 `aweSOM.stream` trains and labels maps chunk by chunk on the CPU for datasets that do not fit in memory. Batch training is a separate algorithm and does not replace the online `Lattice.train_lattice` trainer.
 
 - `train_batch_stream(data_source, xdim, ydim, epochs=60, ...)` reads row-sliceable 2D arrays (`ndarray`, `numpy.memmap`, `h5py.Dataset`, or `NpyReader`) or zero-argument chunk callables. Library defaults are `epochs=60` with radius phases `(20, 10, 30)` from `radius_phases` and `radius_schedule`, `r_min=8` (clamped to `min(r_min, r_max)`), `bmu="auto"` (probing up to 16,384 rows of the first chunk per pass), and `final_pass="full"`. All options after `epochs` are keyword-only, and `phases=(P, T, M)` overrides the phase lengths. Pass `checkpoint="run.npz"` and `resume=True` to write `aweSOM.stream.checkpoint/1` files after each epoch and resume bit for bit in a single process (`read_checkpoint` inspects them).
-- `predict_stream(weights, node_cluster, data_source, ...)` labels streamed sources using `"screen"` (default), `"patch"` (with `lattice_shape=(xdim, ydim)`), or `"numba"`. For callable sources, pass `n_samples` and set `fn.n_feat` (or `fn.n_features`) on the callable to skip the counting pass (`n_features` is a `train_batch_stream`-only keyword). When `out=None`, it allocates an in-memory array in the smallest of `uint8`, `uint16`, and `int32` that holds every entry of `node_cluster` via `aweSOM.inference.narrow_label_dtype`. Pass `out_node` and `out_distance` to record BMU node indices and `float64` Euclidean distances alongside cluster labels, and use `NpyWriter`, `npy_crc32`, and `copy_npy_rows` for direct `.npy` writes with CRC-32 checks.
+- `predict_stream(weights, node_cluster, data_source, ...)` labels streamed sources using `"screen"` (default), `"patch"` (with `lattice_shape=(xdim, ydim)`), `"numba"`, or `"cuda_screen"` (with optional `device`). For callable sources, pass `n_samples` and set `fn.n_feat` (or `fn.n_features`) on the callable to skip the counting pass (`n_features` is a `train_batch_stream`-only keyword). When `out=None`, it allocates an in-memory array in the smallest of `uint8`, `uint16`, and `int32` that holds every entry of `node_cluster` via `aweSOM.inference.narrow_label_dtype`. Pass `out_node` and `out_distance` to record BMU node indices and `float64` Euclidean distances alongside cluster labels, and use `NpyWriter`, `npy_crc32`, and `copy_npy_rows` for direct `.npy` writes with CRC-32 checks.
 - Exact `float64` quantization error and topographic error functions (`quantization_error`, `topographic_error`, `quantization_error_fast`, and `topographic_error_fast`) live in `aweSOM._batch_core`. See `docs/source/streaming.rst` for full examples and the source protocol.
 
 ### Distributed MPI streaming and sharded `.parts` outputs
 
 Install the `[mpi]` extra (`pip install ".[mpi]"`) to run `train_batch_stream` and `predict_stream` across multiple MPI ranks with `mpirun -n <ranks> python -m mpi4py ...`. Importing `aweSOM`, `aweSOM.stream`, `aweSOM.distributed`, or `aweSOM.npy_parts` never imports `mpi4py`; `aweSOM.distributed.get_comm` imports it lazily when called.
 
-- `aweSOM.distributed` exports `get_comm`, `Reducer`, `row_range`, and `node_local_rank`. Pass `comm=get_comm()` to `train_batch_stream` to distribute chunks round-robin across ranks and exchange `float64` accumulators with rank-ordered `Allgather` so every rank holds bitwise-identical weights. Runs with a fixed rank count (including checkpoint and resume, where rank 0 writes the checkpoint and broadcasts stop or error outcomes) are bitwise reproducible. Across different rank counts, the `float64` sums are added in a different order, so trained weights differ in the last bits (release tests on 40,000 rows and a 24x17 map measured a maximum relative weight difference of `1.3e-13` with identical labels across 1, 2, and 4 ranks).
-- Pass `comm` to `predict_stream` so each rank labels its contiguous slice `row_range(n_samples, rank, size)` with no collectives during labelling. Outputs (`out`, `out_node`, `out_distance`) may hold either all rows or only the calling rank's `stop - start` rows.
+- `aweSOM.distributed` exports `get_comm`, `Reducer`, `row_range`, `node_local_rank`, and `gpu_device`. Pass `comm=get_comm()` to `train_batch_stream` to distribute chunks round-robin across ranks and exchange `float64` accumulators with rank-ordered `Allgather` so every rank holds bitwise-identical weights. Runs with a fixed rank count (including checkpoint and resume, where rank 0 writes the checkpoint and broadcasts stop or error outcomes) are bitwise reproducible. Across different rank counts, the `float64` sums are added in a different order, so trained weights differ in the last bits (release tests on 40,000 rows and a 24x17 map measured a maximum relative weight difference of `1.3e-13` with identical labels across 1, 2, and 4 ranks).
+- Pass `comm` to `predict_stream` so each rank labels its contiguous slice `row_range(n_samples, rank, size)` with no collectives during CPU labelling (passing `backend="cuda_screen"` with `comm` and `device=None` calls `gpu_device(comm)` collectively). Outputs (`out`, `out_node`, `out_distance`) may hold either all rows or only the calling rank's `stop - start` rows.
 - On shared network filesystems, keep one writer per file by writing each rank's slice to `part-RRRR.npy` inside `<stem>.parts/` (`awesom-npy-parts` format version 1) and publishing `manifest.json` last via `write_npy_manifest`. `aweSOM.npy_parts` provides `open_npy`, `ShardedNpyArray`, `stitch_npy`, `verify_npy_parts`, `write_npy_manifest`, `part_filename`, and `parts_dir_for` (with `ShardedNpyArray`, `open_npy`, and `stitch_npy` also re-exported from `aweSOM` and `aweSOM.stream`), plus a CLI (`python -m aweSOM.npy_parts verify` and `stitch`). `aweSOM.sce` and `aweSOM.make_sce_clusters` discover and read both plain `.npy` files and `<stem>.parts/` directories transparently (preferring `.npy` when both exist for the same stem). See `docs/source/distributed.rst` for the full guide and launch notes (including the `HFI_NO_CPUAFFINITY=1` site workaround for `libpsm2` clusters).
+
+### CUDA GPU backend (`cuda_screen`)
+
+Install the optional `[cuda]` extra (`pip install ".[cuda]"`, which pulls `cupy-cuda12x`) in a CUDA 12 environment to run exact best-matching-unit search on NVIDIA GPUs. Importing `aweSOM`, `aweSOM.inference`, `aweSOM.stream`, or `aweSOM.distributed` never imports CuPy; `aweSOM.stream.cuda_available()` probes CUDA availability on demand and returns `False` when CuPy or a GPU is absent.
+
+- Enable the backend explicitly with `backend="cuda_screen"` on `aweSOM.inference.predict`, `SOMModel.predict`, `aweSOM.stream.predict_stream`, and `aweSOM.stream.BMUSearcher`, or `bmu="cuda_screen"` on `aweSOM.stream.train_batch_stream`. `bmu="auto"` remains CPU-only, and `Lattice.predict` and `Lattice.best_match` stay CPU-only.
+- Each process or MPI rank uses one CUDA device. Select a device with `CUDA_VISIBLE_DEVICES`, a scheduler flag such as `--gpus-per-task=1`, or `device=aweSOM.distributed.gpu_device(comm)` on `predict_stream` and `BMUSearcher`. Passing `comm` to `predict_stream(..., backend="cuda_screen")` with `device=None` calls `gpu_device(comm)` automatically (collective across `comm`). `train_batch_stream` takes no `device` keyword and runs on each rank's active CUDA device.
+- On GPUs with compute capability 7.0 or higher, large lattices use a faster exact bucketed device search automatically, while smaller or unsupported lattices use the dense exact device search. Both paths return bitwise-identical labels and distances matching CPU `"numba"`. `predict_stream` and `train_batch_stream` overlap host transfers and GPU search and drain all device work cleanly on completion or error. See `docs/source/gpu.rst` for full usage details.
 
 ## 4. Basic Usage - SCE
 

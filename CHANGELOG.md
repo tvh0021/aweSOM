@@ -4,7 +4,86 @@ All notable changes to aweSOM are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.11.0] - 2026-11-23
+## [1.12.0] - 2026-12-03
+
+This release adds the optional `cuda_screen` CUDA GPU backend for exact
+best-matching-unit search, streaming inference, and batch SOM training, along
+with queued host-to-device execution, automatic exact bucketed device search on
+compute capability 7.0+ GPUs, MPI GPU device mapping, and the `[cuda]` extra.
+
+**All CPU training, labelling, U-matrix, streaming, and plain `.npy` SCE
+outputs match `v1.11.0` bit for bit. Existing pickled lattices and
+`format_version` 1 `SOMModel` files load and predict as before. Importing
+`aweSOM`, `aweSOM.inference`, `aweSOM.stream`, or `aweSOM.distributed` never
+imports CuPy or the private GPU modules.**
+
+### Added
+
+- `cuda_screen` CUDA GPU backend across `aweSOM.inference.predict`,
+  `SOMModel.predict`, `aweSOM.stream.predict_stream`,
+  `aweSOM.stream.BMUSearcher`, and `aweSOM.stream.train_batch_stream`
+  (`bmu="cuda_screen"`). Each search scans nodes in `float32` on the device,
+  checks each winner in `float64`, and falls back to a full `float64` device
+  scan for ambiguous rows, exact ties, non-finite inputs, overflow cases, or
+  unsafe weights, returning labels and distances bitwise identical to CPU
+  `numba`. Activation is explicit: `bmu="auto"` stays CPU-only, and
+  `Lattice.predict` and `Lattice.best_match` stay CPU-only.
+- Queued host-to-device execution in `train_batch_stream` (overlapping pinned
+  host chunk staging with device search) and `predict_stream` (overlapping
+  transfers, device search, and writes across CUDA streams, draining cleanly on
+  completion or error), plus automatic exact bucketed device search for large
+  lattices on GPUs with compute capability 7.0 or higher (falling back to the
+  dense exact device search on smaller or unsupported lattices). Validated on
+  NVIDIA GB200 nodes (Grace `aarch64` host, compute capability 10.0, CUDA 12
+  runtime) on one GPU and with two MPI ranks on one node or across two nodes.
+- `aweSOM.stream.cuda_available()` to check CUDA device availability lazily
+  without importing CuPy at package import time.
+- `aweSOM.distributed.gpu_device(comm=None, device_count=None)` to map each
+  rank's node-local rank modulo the visible CUDA device count, plus the
+  optional `device` keyword argument on `predict_stream` and `BMUSearcher`.
+  Passing `comm` to `predict_stream(..., backend="cuda_screen")` with
+  `device=None` calls `gpu_device(comm)` automatically (collective across
+  `comm`).
+- Optional `[cuda]` extra in `setup.py` (`pip install ".[cuda]"` installs
+  `cupy-cuda12x`). SCE on GPU still needs JAX with CUDA.
+- GPU test suites (`tests/gpu_test.py`, `tests/gpu_screen_test.py`,
+  `tests/gpu_screen_host_test.py`, `tests/gpu_bucket_test.py`,
+  `tests/gpu_bucket_host_test.py`, `tests/gpu_glue_test.py`,
+  `tests/gpu_pipeline_test.py`, `tests/gpu_train_pipeline_test.py`,
+  `tests/gpu_device_retain_test.py`, `tests/label_mpi_gpu_test.py`, helper
+  `tests/fake_cupy.py`, fixtures `tests/fixtures/scale_out_cpu.npz` and
+  `tests/fixtures/scale_out_cpu.json`, and queued-GPU checks in
+  `tests/stream_input_check_test.py`), plus `NUMBA_NUM_THREADS: "4"`,
+  `timeout-minutes: 45`, and `-o faulthandler_timeout=240` on the `pytest`
+  matrix job in `.github/workflows/tests.yml`.
+
+### Fixed
+
+- `train_batch_stream(..., resume=True)` under MPI no longer deadlocks when
+  ranks on different nodes disagree about whether the checkpoint file exists
+  (seen on a parallel file system right after rank 0 wrote it). Rank 0 alone
+  checks and reads the checkpoint and broadcasts the resumed state, or its
+  error, to every rank (covered by `tests/stream_mpi_test.py`).
+- Lazy-load `ShardedNpyArray`, `open_npy`, `stitch_npy`, and the `npy_parts`
+  submodule from `aweSOM.__init__` via PEP 562 `__getattr__` and `__dir__`, so
+  running `python -m aweSOM.npy_parts` no longer emits a `runpy`
+  `RuntimeWarning` (covered by `tests/npy_parts_test.py`).
+- Clarified the `predict_stream` docstring in `aweSOM.stream` to state that the
+  caller opens per-rank `NpyWriter` files, gathers part records, and calls
+  `write_npy_manifest` on rank 0.
+- Updated the `1.11.0` heading date in `CHANGELOG.md` from `2026-11-23` to
+  `2026-11-24` to match the local date of the `v1.11.0` GitHub release after
+  the midnight rollover.
+
+### Documentation
+
+- Added `docs/source/gpu.rst` (linked from `docs/source/index.rst`), updated
+  `docs/source/backends.rst`, `docs/source/model.rst`,
+  `docs/source/streaming.rst`, `docs/source/distributed.rst`,
+  `docs/source/installation.rst`, `docs/source/testing.rst`, `README.md`, and
+  `BENCHMARKS.md`.
+
+## [1.11.0] - 2026-11-24
 
 This release adds multi-rank CPU MPI streaming training and labelling, sharded
 `<stem>.parts/` array outputs with CRC-32 verification and stitching, SCE
@@ -673,6 +752,7 @@ Trained lattices, cluster maps and SCE outputs are unchanged.
 
 JOSS publication version.
 
+[1.12.0]: https://github.com/tvh0021/aweSOM/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/tvh0021/aweSOM/compare/v1.10.1...v1.11.0
 [1.10.1]: https://github.com/tvh0021/aweSOM/compare/v1.10.0...v1.10.1
 [1.10.0]: https://github.com/tvh0021/aweSOM/compare/v1.9.0...v1.10.0

@@ -3,8 +3,11 @@
 import numpy as np
 import pytest
 
+from aweSOM import _gpu_screen
 from aweSOM.inference import predict
 from aweSOM.stream import predict_stream, train_batch_stream
+
+from fake_cupy import StandIn
 
 
 def test_sol_repro_cpu_predict_stream_matches_predict():
@@ -111,6 +114,48 @@ def test_predict_stream_callable_changes_shape_mid_stream(backend, prefetch, bad
             lattice_shape=shape,
             prefetch=prefetch,
         )
+
+
+@pytest.mark.parametrize("bad_feat", [2, 5])
+def test_predict_stream_queued_gpu_mismatched_and_mid_stream(monkeypatch, bad_feat):
+    cancelled = []
+
+    class TrackingStandIn(StandIn):
+        def cancel(self):
+            cancelled.append(True)
+
+    monkeypatch.setattr(_gpu_screen, "GpuScreenSearcher", TrackingStandIn)
+    w = np.zeros((6, 3))
+    clusters = np.arange(6, dtype=np.int32)
+    msg = f"data has {bad_feat} features but the lattice has 3"
+
+    with pytest.raises(ValueError, match=f"^{msg}$"):
+        predict_stream(
+            w,
+            clusters,
+            np.zeros((5, bad_feat), dtype=np.float32),
+            chunk=3,
+            backend="cuda_screen",
+            prefetch=False,
+        )
+    assert cancelled
+
+    cancelled.clear()
+    src = _MidStreamCallable(
+        np.zeros((3, 3), dtype=np.float32),
+        np.zeros((3, bad_feat), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match=f"^{msg}$"):
+        predict_stream(
+            w,
+            clusters,
+            src,
+            n_samples=6,
+            chunk=3,
+            backend="cuda_screen",
+            prefetch=False,
+        )
+    assert cancelled
 
 
 @pytest.mark.parametrize("bmu", ["numba", "screen", "patch", "auto"])

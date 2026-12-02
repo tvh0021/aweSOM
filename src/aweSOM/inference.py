@@ -730,15 +730,18 @@ def predict(
     patches, and requires ``lattice_shape=(xdim, ydim)``; it is fastest on
     trained lattices of a few thousand nodes or more. ``backend="numba"`` runs
     :func:`best_match_nodes`, the reference float64 scan.
+    ``backend="cuda_screen"`` runs a float32 CuPy scan on a CUDA device,
+    checks each winner in float64, and falls back to a full float64 scan on
+    ambiguous rows (requires the optional ``[cuda]`` extra).
 
     Tie and non-finite contract (D3):
         Exact ties assign ``node_cluster[lowest_idx]`` using the lowest tied
         node index. Every backend skips nodes with ``NaN`` distances, and any
         row with no finite distance, including ``NaN``, ``+inf``, or ``-inf``
         coordinates against finite weights, receives ``node_cluster[0]`` and
-        Euclidean distance ``inf``. All three backends ``"screen"``,
-        ``"patch"``, and ``"numba"`` return bitwise-identical ``int32`` labels
-        and ``float64`` Euclidean distances.
+        Euclidean distance ``inf``. All four backends ``"screen"``,
+        ``"patch"``, ``"numba"``, and ``"cuda_screen"`` return
+        bitwise-identical ``int32`` labels and ``float64`` Euclidean distances.
 
     Args:
         weights (np.ndarray): [nodes, F] lattice weights.
@@ -748,8 +751,8 @@ def predict(
             Defaults to None (2**20).
         return_distance (bool, optional): Also return the Euclidean BMU distance.
             Defaults to False.
-        backend (str, optional): ``"screen"``, ``"patch"``, or ``"numba"``.
-            Defaults to ``"screen"``.
+        backend (str, optional): ``"screen"``, ``"patch"``, ``"numba"``, or
+            ``"cuda_screen"``. Defaults to ``"screen"``.
         lattice_shape (tuple[int, int] | None, optional): ``(xdim, ydim)``,
             required by ``backend="patch"``.
 
@@ -774,8 +777,13 @@ def predict(
         nodes_idx, dist2 = best_match_nodes_patch(
             weights, data, *lattice_shape, chunk=DEFAULT_CHUNK if chunk is None else chunk
         )
+    elif backend == "cuda_screen":
+        from ._gpu_screen import best_match_nodes_cuda_screen
+        nodes_idx, dist2 = best_match_nodes_cuda_screen(
+            weights, data, chunk=DEFAULT_CHUNK if chunk is None else chunk
+        )
     else:
-        raise ValueError('backend must be "numba", "screen" or "patch"')
+        raise ValueError('backend must be "numba", "screen", "patch" or "cuda_screen"')
     labels = node_cluster[nodes_idx]
     if return_distance:
         return labels, np.sqrt(dist2)

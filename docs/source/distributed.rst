@@ -12,7 +12,7 @@ Install the optional ``[mpi]`` extra to pull in ``mpi4py`` on a system that alre
 
     pip install ".[mpi]"
 
-Importing :mod:`aweSOM`, :mod:`aweSOM.stream`, :mod:`aweSOM.distributed`, or :mod:`aweSOM.npy_parts` never imports ``mpi4py``. Only :func:`aweSOM.distributed.get_comm` and :func:`aweSOM.distributed.node_local_rank` import ``mpi4py`` lazily when called.
+Importing :mod:`aweSOM`, :mod:`aweSOM.stream`, :mod:`aweSOM.distributed`, or :mod:`aweSOM.npy_parts` never imports ``mpi4py`` or CuPy. Only :func:`aweSOM.distributed.get_comm` and :func:`aweSOM.distributed.node_local_rank` import ``mpi4py`` lazily when called, and in :mod:`aweSOM.distributed` only :func:`~aweSOM.distributed.gpu_device` imports CuPy, lazily, when ``device_count`` is omitted.
 
 Launch multi-rank scripts through ``python -m mpi4py`` so an unhandled exception on one rank aborts the whole job instead of hanging other ranks in a collective call:
 
@@ -25,11 +25,12 @@ On clusters that use Intel Omni-Path and ``libpsm2``, the fabric library may pin
 Communicator helpers
 --------------------
 
-:mod:`aweSOM.distributed` exports four public items:
+:mod:`aweSOM.distributed` exports five public items:
 
 - :func:`aweSOM.distributed.get_comm`: returns ``MPI.COMM_WORLD`` when ``mpi4py`` is installed and more than one rank is running, or ``None`` otherwise. Call it once on the main thread.
 - :func:`aweSOM.distributed.row_range`: splits ``n`` rows across ``size`` ranks into deterministic, contiguous ranges ``[start, stop)`` that differ in length by at most one row.
 - :func:`aweSOM.distributed.node_local_rank`: returns the zero-based rank of the calling process among the ranks of ``comm`` on the same host (or ``0`` when ``comm`` is ``None``). It uses ``comm.Split_type(MPI.COMM_TYPE_SHARED)``, which is collective across ``comm``, and reads no system information files.
+- :func:`aweSOM.distributed.gpu_device`: maps the calling process's :func:`~aweSOM.distributed.node_local_rank` modulo the visible CUDA device count (or an explicit ``device_count``), importing CuPy lazily only when ``device_count`` is omitted. Like ``node_local_rank``, it is collective across ``comm`` (see :doc:`gpu`).
 - :class:`aweSOM.distributed.Reducer`: wraps an ``mpi4py`` communicator for rank-0 ``float64`` broadcasts (:meth:`~aweSOM.distributed.Reducer.bcast`), Python object broadcasts (:meth:`~aweSOM.distributed.Reducer.bcast_object`), and rank-ordered ``Allgather`` pass reductions (:meth:`~aweSOM.distributed.Reducer.reduce_pass`).
 
 Multi-rank training, checkpointing, and reproducibility
@@ -46,7 +47,7 @@ Reproducibility rules:
 Multi-rank labelling and the one-writer-per-file rule
 -----------------------------------------------------
 
-Pass ``comm`` to :func:`aweSOM.stream.predict_stream` so each rank labels only the contiguous slice ``row_range(n_samples, rank, size)`` with no collective communication during labelling.
+Pass ``comm`` to :func:`aweSOM.stream.predict_stream` so each rank labels only the contiguous slice ``row_range(n_samples, rank, size)``. CPU backends perform no collective communication during labelling. When ``backend="cuda_screen"`` is called with ``comm`` and ``device=None``, :func:`aweSOM.stream.predict_stream` calls :func:`aweSOM.distributed.gpu_device` up front, making the call collective across ``comm`` (see :doc:`gpu`).
 
 Each output argument (``out``, ``out_node``, ``out_distance``) may hold either all ``n_samples`` rows or only this rank's ``stop - start`` rows:
 

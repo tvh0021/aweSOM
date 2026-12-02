@@ -128,6 +128,22 @@ def test_mpi_callable_resume(tmp_path, ranks):
 
 
 @needs_mpi
+def test_mpi_resume_decided_by_rank0_only(tmp_path):
+    """Deadlock seen on Horizon: rank 0 saw the checkpoint, rank 1 did not, and the two ranks
+    waited in different collectives. Rank 1 here never sees the file; the run must still resume
+    bitwise, and a checkpoint that rank 0 rejects must raise on both ranks instead of hanging."""
+    outs = run_worker(2, tmp_path, "resume_unseen")
+    assert len(outs) == 2
+    for o in outs:
+        assert sha(o["resumed"]) == sha(outs[0]["uninterrupted"])
+        assert int(o["resumed_from"]) == 2 and int(o["calls"]) == 7
+    r0, r1 = (list(o["outcome"]) for o in outs)
+    assert r0[0].startswith("ValueError: checkpoint has epochs=5, this run 6")
+    assert r1[0].startswith("rank 0 could not resume from checkpoint ")
+    assert "ValueError(" in r1[0] and "epochs=5" in r1[0]
+
+
+@needs_mpi
 def test_mpi_fixed_rank_count_is_bitwise_reproducible(tmp_path):
     for d in ("a", "b"):
         (tmp_path / d).mkdir()
