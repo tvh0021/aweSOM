@@ -78,6 +78,29 @@ def main(scenario, out):
         w, info, src = run_callable(x, comm, checkpoint=ck, resume=True)
         w_full, _, _ = run_callable(x, comm)
         res.update(resumed=w, uninterrupted=w_full, resumed_from=info["resumed_from"], calls=src.calls)
+    elif scenario == "resume_unseen":
+        # Rank 0 owns the checkpoint; every other rank is pointed at a path that does not exist,
+        # as on a parallel file system that has not yet shown the file. Only rank 0 may look.
+        ck = str(Path(out) / "ck.npz") if rank == 0 else str(Path(out) / "missing-dir" / "ck.npz")
+        try:
+            run_callable(x, comm, checkpoint=ck, resume=True, fail_at_call=4)
+            raise RuntimeError("the interrupted run did not stop")
+        except Stop:
+            pass
+        w, info, src = run_callable(x, comm, checkpoint=ck, resume=True)
+        w_full, _, _ = run_callable(x, comm)
+        # A checkpoint that rank 0 rejects (other epoch count) must raise on every rank.
+        outcome = []
+        try:
+            train_batch_stream(Windows(x, 12000, 3000), *LATTICE, epochs=6, r_min=2, seed=SEED, n_samples=12000,
+                               final_pass="none", comm=comm, checkpoint=ck, resume=True)
+            outcome.append("finished")
+        except ValueError as exc:
+            outcome.append("ValueError: " + str(exc))
+        except RuntimeError as exc:
+            outcome.append(str(exc))
+        res.update(resumed=w, uninterrupted=w_full, resumed_from=info["resumed_from"], calls=src.calls,
+                   outcome=np.array(outcome))
     elif scenario == "stop":
         # Rank 0's callback stops the run after epoch 1; then rank 0's checkpoint write fails.
         def cb(e, w):

@@ -1211,7 +1211,7 @@ def train_batch_stream(
         if sample_fraction < 1.0:
             expect.update(sample_seed=int(s_seed), sample_block=int(sample_block))
 
-        if resume and os.path.exists(checkpoint):
+        def load_resume() -> dict:
             meta, arrays = read_checkpoint(checkpoint)
             if meta.get("ranks") != size:
                 raise ValueError(f"checkpoint was written by a run with {meta.get('ranks')} rank(s), this run has "
@@ -1221,18 +1221,39 @@ def train_batch_stream(
                     raise ValueError(f"checkpoint has {k}={meta.get(k)!r}, this run {v!r}")
             if not np.array_equal(arrays["radius"], radii):
                 raise ValueError("checkpoint radius schedule differs (r_max, r_min, epochs or phases)")
-            start = int(meta["epoch"])
-            w = np.array(arrays["weights"], np.float64)
+            return dict(start=int(meta["epoch"]), w=np.array(arrays["weights"], np.float64),
+                        rec={k: np.array(arrays[k]) for k in keys}, rows=np.array(arrays["rows_per_epoch"]),
+                        fallbacks=np.array(arrays["fallbacks"]), qe=np.array(arrays["qe"]),
+                        qe_initial=float(meta["qe_initial"]), bmu_kind=list(meta["bmu_kind"]),
+                        rank_rec={k: list(meta["rank_records"][k]) for k in _RANK_FIELDS},
+                        calls=None if meta.get("calls") is None else int(meta["calls"]))
+
+        # Under MPI only rank 0 looks at the checkpoint: a parallel file system can show the
+        # file to one rank and not yet to another, and ranks that disagree on resuming would
+        # wait in different collectives. Rank 0 broadcasts the decision, or its error.
+        state, failure = None, None
+        if root or red is None:
+            try:
+                if resume and os.path.exists(checkpoint):
+                    state = load_resume()
+            except BaseException as exc:
+                failure = exc
+        if red is not None:
+            state_w = state.pop("w") if state is not None else None
+            status, state = red.bcast_object((None if failure is None else repr(failure), state))
+            if status is not None and not root:
+                raise RuntimeError(f"rank 0 could not resume from checkpoint {checkpoint}: {status}")
+        if failure is not None:
+            raise failure
+        if state is not None:
+            start, qe_initial = state["start"], state["qe_initial"]
             for k in keys:
-                rec[k][:] = arrays[k]
-            rows[:] = arrays["rows_per_epoch"]
-            fallbacks[:] = arrays["fallbacks"]
-            qe_after[:] = arrays["qe"]
-            qe_initial = float(meta["qe_initial"])
-            bmu_kinds = list(meta["bmu_kind"])
-            rank_rec = {k: list(meta["rank_records"][k]) for k in _RANK_FIELDS}
-            if meta.get("calls") is not None and fn is not None and hasattr(fn, "calls"):
-                fn.calls = int(meta["calls"])
+                rec[k][:] = state["rec"][k]
+            rows[:], fallbacks[:], qe_after[:] = state["rows"], state["fallbacks"], state["qe"]
+            bmu_kinds, rank_rec = state["bmu_kind"], state["rank_rec"]
+            if state["calls"] is not None and fn is not None and hasattr(fn, "calls"):
+                fn.calls = state["calls"]
+            w = state["w"] if red is None else red.bcast(state_w if root else None, (n_nodes, n_feat))
         else:
             w = None
             if initial_weights is not None:
